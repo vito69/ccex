@@ -18,7 +18,7 @@ An asynchronous Python script for real-time cryptocurrency market monitoring and
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com
+   git clone https://github.com/vito69/ccex.git
    cd ccex
    ```
 
@@ -42,3 +42,50 @@ You can easily customize the scanner parameters at the top of `ccex.py`:
 
 ## Disclaimer
 This project is for educational and analytical purposes only. It does not account for exchange-specific maker/taker fees, network withdrawal fees, or order book slippage. Nothing in this repository constitutes financial or investment advice.
+
+
+
+
+# Crypto Arbitrage Monitor (CCEX)
+
+Asynchroniczny skrypt w języku Python do monitorowania rynku kryptowalut w czasie rzeczywistym i wykrywania okazji arbitrażowych dla pary **BTC/USDT** pomiędzy kilkudziesięcioma giełdami.
+
+## Główne funkcje
+- **Skanowanie równoległe (Asyncio)** – odpytuje wszystkie giełdy jednocześnie w czasie ~1–2 sekund.
+- **Inteligentne filtrowanie spreadów** – odrzuca mikro-różnice zjadane przez prowizje (`< 0.3%`) oraz nierealne skoki cenowe wynikające z zablokowanych portfeli lub braku płynności (`> 3.0%`).
+- **Automatyczny zapis historii** – zapisuje znalezione okazje wraz ze znacznikiem czasu UTC do pliku `exchen2.csv` i wyświetla ranking **TOP 10** najbardziej dochodowych par giełd.
+- **Samonaprawiająca się konfiguracja** – obsługuje listy giełd oddzielone przecinkami lub nowymi liniami, a w razie braku pliku `ccex.csv` generuje go automatycznie.
+
+## Użyte technologie
+- **Python 3.10+** – główny język projektu.
+- **CCXT (`ccxt.async_support`)** – ujednolicone API do komunikacji z giełdami kryptowalut.
+- **Asyncio** – współbieżne wykonywanie zapytań sieciowych z kontrolą limitu czasu (`timeout`).
+- **Pandas** – przetwarzanie danych cenowych, agregacja statystyk oraz obsługa plików CSV.
+
+## Instalacja i uruchomienie
+
+1. **Sklonuj repozytorium:**
+   ```bash
+   git clone https://github.com
+   cd ccex
+   ```
+
+2. **Zainstaluj wymagane biblioteki:**
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+3. **Uruchom skaner:**
+   ```bash
+   python ccex.py
+   ```
+   *(Aby bezpiecznie zatrzymać skrypt w dowolnym momencie, naciśnij `Ctrl + C`.)*
+
+## Konfiguracja
+Parametry działania można łatwo dostosować na górze pliku `ccex.py`:
+- `PAIR` – monitorowana para walutowa (domyślnie `"BTC/USDT"`).
+- `MIN_PROFIT` / `MAX_PROFIT` – zakres akceptowanego zysku brutto w procentach (domyślnie `0.3` – `3.0`).
+- `ccex.csv` – lista giełd obsługiwanych przez bibliotekę CCXT (jedna nazwa w linii lub oddzielone przecinkami).
+
+## Zastrzeżenie (Disclaimer)
+Projekt ma charakter wyłącznie edukacyjny i analityczny. Nie uwzględnia indywidualnych stawek prowizji maker/taker, opłat sieciowych za transfer środków między giełdami ani poślizgu cenowego (slippage). Nie stanowi porady inwestycyjnej.
