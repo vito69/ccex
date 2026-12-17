@@ -61,7 +61,7 @@ def load_exchanges(filename: str) -> list[str]:
         return list(dict.fromkeys([ex.strip().lower() for ex in content.split(",") if ex.strip()]))
 
 
-def init_ws_exchanges(exchange_ids: list[str]) -> dict[str, ccxtpro.Exchange]:
+async def init_ws_exchanges(exchange_ids: list[str]) -> dict[str, ccxtpro.Exchange]:
     """Inicjalizuje tylko te giełdy, które wspierają strumień watchOrderBook."""
     instances = {}
     for ex_id in exchange_ids:
@@ -72,7 +72,7 @@ def init_ws_exchanges(exchange_ids: list[str]) -> dict[str, ccxtpro.Exchange]:
                 instances[ex_id] = ex
             else:
                 # Zamykamy instancje bez wsparcia WebSocket dla order booka
-                asyncio.create_task(ex.close())
+                await ex.close()
     return instances
 
 
@@ -290,6 +290,8 @@ async def evaluator_and_writer_loop(
                                 asyncio.to_thread(_sync_compact_parquet, parts_snapshot, archive_path)
                             )
     finally:
+        if compaction_task is not None and not compaction_task.done():
+            await asyncio.shield(compaction_task)
         # Bezpieczny zrzut pozostałych rekordów przy zatrzymaniu programu (Ctrl+C)
         if buffer_rows:
             batch_path = out_dir / f"part_{int(time.time() * 1000)}_final.parquet"
@@ -300,7 +302,7 @@ async def evaluator_and_writer_loop(
 async def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     exchange_ids = load_exchanges(INPUT_FILE)
-    exchanges = init_ws_exchanges(exchange_ids)
+    exchanges = await init_ws_exchanges(exchange_ids)
     if not exchanges:
         print("Żadna z wybranych giełd nie wspiera WebSocket watchOrderBook.")
         return
@@ -325,6 +327,7 @@ async def main():
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.sleep(0.1)
         await asyncio.gather(*(ex.close() for ex in exchanges.values()), return_exceptions=True)
 
 
