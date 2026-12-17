@@ -102,36 +102,49 @@ def calc_effective_price(levels: list[list[float]], target_usdt: float) -> tuple
     return target_usdt / total_base, available_usdt
 
 
+async def _update_single_exchange_volume(
+    ex_id: str,
+    ex: ccxtpro.Exchange,
+    pairs: list[str],
+    allowed_markets: set[tuple[str, str]],
+) -> None:
+    try:
+        if ex.has.get("fetchTickers"):
+            tickers = await ex.fetch_tickers(pairs)
+            for pair in pairs:
+                t = tickers.get(pair)
+                if t:
+                    qv = t.get("quoteVolume")
+                    if qv is None and t.get("baseVolume") and t.get("last"):
+                        qv = float(t["baseVolume"]) * float(t["last"])
+                    if qv is not None and float(qv) >= MIN_24H_VOLUME_USDT:
+                        allowed_markets.add((pair, ex_id))
+                    else:
+                        allowed_markets.discard((pair, ex_id))
+        else:
+            # Jeśli giełda nie zwraca zbiorczego wolumenu, dopuszczamy rynek do weryfikacji arkuszem
+            for pair in pairs:
+                allowed_markets.add((pair, ex_id))
+    except Exception:
+        # W razie błędu zapytania o wolumen nie blokujemy istniejących rynków
+        for pair in pairs:
+            allowed_markets.add((pair, ex_id))
+
+
 async def volume_updater_loop(
     exchanges: dict[str, ccxtpro.Exchange],
     pairs: list[str],
     allowed_markets: set[tuple[str, str]],
 ) -> None:
-    """W tle okresowo sprawdza wolumen 24h i aktualizuje białą listę płynnych rynków."""
+    """W tle współbieżnie sprawdza wolumen 24h na wszystkich giełdach."""
     while True:
-        for ex_id, ex in exchanges.items():
-            try:
-                if ex.has.get("fetchTickers"):
-                    tickers = await ex.fetch_tickers(pairs)
-                    for pair in pairs:
-                        t = tickers.get(pair)
-                        if t:
-                            qv = t.get("quoteVolume")
-                            if qv is None and t.get("baseVolume") and t.get("last"):
-                                qv = float(t["baseVolume"]) * float(t["last"])
-                            if qv is not None and float(qv) >= MIN_24H_VOLUME_USDT:
-                                allowed_markets.add((pair, ex_id))
-                            else:
-                                allowed_markets.discard((pair, ex_id))
-                else:
-                    # Jeśli giełda nie zwraca zbiorczego wolumenu, dopuszczamy rynek do weryfikacji arkuszem
-                    for pair in pairs:
-                        allowed_markets.add((pair, ex_id))
-            except Exception:
-                # W razie błędu zapytania o wolumen nie blokujemy istniejących rynków
-                for pair in pairs:
-                    allowed_markets.add((pair, ex_id))
-
+        await asyncio.gather(
+            *(
+                _update_single_exchange_volume(ex_id, ex, pairs, allowed_markets)
+                for ex_id, ex in exchanges.items()
+            ),
+            return_exceptions=True,
+        )
         await asyncio.sleep(VOL_REFRESH_SEC)
 
 
@@ -174,12 +187,18 @@ async def watch_pair_loop(
             await asyncio.sleep(3.0)
 
 
-def _sync_compact_parquet(out_dir: Path, archive_path: Path) -> int:
-    part_files = sorted(out_dir.glob("part_*.parquet"))
+def _sync_write_batch(rows: list[dict], batch_path: Path) -> None:
+    pl.DataFrame(rows).write_parquet(batch_path)
+
+
+def _sync_compact_parquet(part_files: list[Path], archive_path: Path) -> int:
     if not part_files:
         return 0
 
-    sources = [str(p) for p in part_files]
+    sources = [str(p) for p in part_files if p.exists()]
+    if not sources:
+        return 0
+
     if archive_path.exists():
         sources.insert(0, str(archive_path))
 
@@ -198,110 +217,119 @@ async def evaluator_and_writer_loop(
     out_dir: Path,
     archive_path: Path,
 ) -> None:
-    """Co 250 ms analizuje stan w pamięci za pomocą Polars i zapisuje okazje do Parquet."""
+    """Co 250 ms analizuje stan w pamięci i asynchronicznie zapisuje okazje do Parquet."""
     last_alert_ts: dict[tuple[str, str, str], float] = {}
     buffer_rows: list[dict] = []
     last_flush = time.monotonic()
     flush_count = 0
     compaction_task: asyncio.Task | None = None
 
-    while True:
-        await asyncio.sleep(EVAL_INTERVAL_SEC)
-        now_mono = time.monotonic()
-        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    try:
+        while True:
+            await asyncio.sleep(EVAL_INTERVAL_SEC)
+            now_mono = time.monotonic()
+            now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
-        # Zbieramy aktualne notowania (nie starsze niż 5 sekund)
-        snapshot = []
-        for pair, ex_map in state.items():
-            for ex_id, rec in list(ex_map.items()):
-                if now_mono - rec["updated_at"] <= 5.0:
-                    snapshot.append(rec)
+            for pair, ex_map in state.items():
+                valid_recs = [
+                    rec for rec in ex_map.values()
+                    if now_mono - rec["updated_at"] <= 5.0
+                ]
+                if len(valid_recs) < 2:
+                    continue
 
-        if len(snapshot) >= 2:
-            df = pl.DataFrame(snapshot)
+                best_ask_rec = min(valid_recs, key=lambda r: r["eff_ask"])
+                best_bid_rec = max(valid_recs, key=lambda r: r["eff_bid"])
 
-            opps_df = (
-                df.group_by("pair")
-                .agg(
-                    pl.col("exchange").sort_by("eff_ask").first().alias("ex_ask"),
-                    pl.col("eff_ask").min().alias("vwap_ask"),
-                    pl.col("ask_liq_usdt").sort_by("eff_ask").first().alias("liq_ask_usdt"),
-                    pl.col("exchange").sort_by("eff_bid").last().alias("ex_bid"),
-                    pl.col("eff_bid").max().alias("vwap_bid"),
-                    pl.col("bid_liq_usdt").sort_by("eff_bid").last().alias("liq_bid_usdt"),
-                    pl.len().alias("active_ex"),
-                )
-                .filter(pl.col("active_ex") >= 2)
-                .with_columns(
-                    (((pl.col("vwap_bid") - pl.col("vwap_ask")) / pl.col("vwap_ask")) * 100)
-                    .round(3)
-                    .alias("net_spread_%")
-                )
-                .filter(pl.col("net_spread_%").is_between(MIN_PROFIT, MAX_PROFIT))
-            )
+                vwap_ask = best_ask_rec["eff_ask"]
+                vwap_bid = best_bid_rec["eff_bid"]
+                spread_pct = round(((vwap_bid - vwap_ask) / vwap_ask) * 100, 3)
 
-            if not opps_df.is_empty():
-                for row in opps_df.iter_rows(named=True):
-                    key = (row["pair"], row["ex_ask"], row["ex_bid"])
+                if MIN_PROFIT <= spread_pct <= MAX_PROFIT:
+                    ex_ask = best_ask_rec["exchange"]
+                    ex_bid = best_bid_rec["exchange"]
+                    key = (pair, ex_ask, ex_bid)
+
                     if now_mono - last_alert_ts.get(key, 0.0) >= ALERT_COOLDOWN_SEC:
                         last_alert_ts[key] = now_mono
                         record = {
                             "timestamp_utc": now_utc,
-                            "pair": row["pair"],
-                            "exchange_ask": row["ex_ask"],
-                            "vwap_ask": round(row["vwap_ask"], 6),
-                            "liq_ask_usdt": row["liq_ask_usdt"],
-                            "exchange_bid": row["ex_bid"],
-"vwap_bid": round(row["vwap_bid"], 6),
-"liq_bid_usdt": row["liq_bid_usdt"],
-"profit_pct": row["net_spread_%"],
-}
-buffer_rows.append(record)
-print(
-f"[{now_utc}] {record['pair']} | "
-f"KUP: {record['exchange_ask']} @ {record['vwap_ask']} (płynność: {record['liq_ask_usdt']}$) -> "
-f"SPRZEDAJ: {record['exchange_bid']} @ {record['vwap_bid']} (płynność: {record['liq_bid_usdt']}$) | "
-f"Zysk VWAP: +{record['profit_pct']}%"
-)
-# Okresowy zrzut bufora z RAM do Parquet
-if buffer_rows and (now_mono - last_flush >= FLUSH_EVERY_SEC):
-batch_path = out_dir / f"part_{int(time.time() * 1000)}.parquet"
-pl.DataFrame(buffer_rows).write_parquet(batch_path)
-print(f"  [Parquet] Zapisano {len(buffer_rows)} okazji do {batch_path.name}")
-buffer_rows.clear()
-last_flush = now_mono
-flush_count += 1
-if flush_count % COMPACT_EVERY_FLUSHES == 0:
-if compaction_task is None or compaction_task.done():
-compaction_task = asyncio.create_task(
-asyncio.to_thread(_sync_compact_parquet, out_dir, archive_path)
-)
+                            "pair": pair,
+                            "exchange_ask": ex_ask,
+                            "vwap_ask": round(vwap_ask, 6),
+                            "liq_ask_usdt": best_ask_rec["ask_liq_usdt"],
+                            "exchange_bid": ex_bid,
+                            "vwap_bid": round(vwap_bid, 6),
+                            "liq_bid_usdt": best_bid_rec["bid_liq_usdt"],
+                            "profit_pct": spread_pct,
+                        }
+                        buffer_rows.append(record)
+                        print(
+                            f"[{now_utc}] {record['pair']} | "
+                            f"KUP: {record['exchange_ask']} @ {record['vwap_ask']} (płynność: {record['liq_ask_usdt']}$) -> "
+                            f"SPRZEDAJ: {record['exchange_bid']} @ {record['vwap_bid']} (płynność: {record['liq_bid_usdt']}$) | "
+                            f"Zysk VWAP: +{record['profit_pct']}%"
+                        )
+
+            # Nieblokujący zrzut bufora z RAM do Parquet
+            if buffer_rows and (now_mono - last_flush >= FLUSH_EVERY_SEC):
+                rows_to_write = buffer_rows.copy()
+                buffer_rows.clear()
+                last_flush = now_mono
+                flush_count += 1
+
+                batch_path = out_dir / f"part_{int(time.time() * 1000)}.parquet"
+                await asyncio.to_thread(_sync_write_batch, rows_to_write, batch_path)
+                print(f"  [Parquet] Zapisano {len(rows_to_write)} okazji do {batch_path.name}")
+
+                if flush_count % COMPACT_EVERY_FLUSHES == 0:
+                    if compaction_task is None or compaction_task.done():
+                        parts_snapshot = sorted(out_dir.glob("part_*.parquet"))
+                        if parts_snapshot:
+                            compaction_task = asyncio.create_task(
+                                asyncio.to_thread(_sync_compact_parquet, parts_snapshot, archive_path)
+                            )
+    finally:
+        # Bezpieczny zrzut pozostałych rekordów przy zatrzymaniu programu (Ctrl+C)
+        if buffer_rows:
+            batch_path = out_dir / f"part_{int(time.time() * 1000)}_final.parquet"
+            _sync_write_batch(buffer_rows, batch_path)
+            print(f"  [Parquet] Zapisano pozostałe {len(buffer_rows)} okazji do {batch_path.name}")
+
+
 async def main():
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-exchange_ids = load_exchanges(INPUT_FILE)
-exchanges = init_ws_exchanges(exchange_ids)
-if not exchanges:
-print("Żadna z wybranych giełd nie wspiera WebSocket watchOrderBook.")
-return
-print(f"Uruchamianie strumieni WebSocket dla {len(exchanges)} giełd: {', '.join(exchanges.keys())}")
-print(f"Pary: {', '.join(PAIRS)} | Wielkość symulacji VWAP: {TARGET_TRADE_USDT} USDT")
-print(f"Min. wolumen 24h: {MIN_24H_VOLUME_USDT:,} USDT | Filtr zysku: {MIN_PROFIT}% - {MAX_PROFIT}%\n")
-state: dict[str, dict[str, dict]] = {pair: {} for pair in PAIRS}
-allowed_markets: set[tuple[str, str]] = {(p, ex) for p in PAIRS for ex in exchanges}
-tasks = [asyncio.create_task(volume_updater_loop(exchanges, PAIRS, allowed_markets))]
-for ex_id, ex in exchanges.items():
-for pair in PAIRS:
-tasks.append(asyncio.create_task(watch_pair_loop(ex_id, ex, pair, state, allowed_markets)))
-tasks.append(asyncio.create_task(evaluator_and_writer_loop(state, OUT_DIR, ARCHIVE_FILE)))
-try:
-await asyncio.gather(*tasks)
-finally:
-for t in tasks:
-t.cancel()
-await asyncio.gather(tasks, return_exceptions=True)
-await asyncio.gather((ex.close() for ex in exchanges.values()), return_exceptions=True)
-if name == "main":
-try:
-asyncio.run(main())
-except KeyboardInterrupt:
-print("\nZatrzymano skaner WebSocket.")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    exchange_ids = load_exchanges(INPUT_FILE)
+    exchanges = init_ws_exchanges(exchange_ids)
+    if not exchanges:
+        print("Żadna z wybranych giełd nie wspiera WebSocket watchOrderBook.")
+        return
+
+    print(f"Uruchamianie strumieni WebSocket dla {len(exchanges)} giełd: {', '.join(exchanges.keys())}")
+    print(f"Pary: {', '.join(PAIRS)} | Wielkość symulacji VWAP: {TARGET_TRADE_USDT} USDT")
+    print(f"Min. wolumen 24h: {MIN_24H_VOLUME_USDT:,} USDT | Filtr zysku: {MIN_PROFIT}% - {MAX_PROFIT}%\n")
+
+    state: dict[str, dict[str, dict]] = {pair: {} for pair in PAIRS}
+    allowed_markets: set[tuple[str, str]] = {(p, ex) for p in PAIRS for ex in exchanges}
+
+    tasks = [asyncio.create_task(volume_updater_loop(exchanges, PAIRS, allowed_markets))]
+    for ex_id, ex in exchanges.items():
+        for pair in PAIRS:
+            tasks.append(asyncio.create_task(watch_pair_loop(ex_id, ex, pair, state, allowed_markets)))
+
+    tasks.append(asyncio.create_task(evaluator_and_writer_loop(state, OUT_DIR, ARCHIVE_FILE)))
+
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(ex.close() for ex in exchanges.values()), return_exceptions=True)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nZatrzymano skaner WebSocket.")
