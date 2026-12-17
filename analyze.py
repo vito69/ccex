@@ -1,3 +1,25 @@
+from pathlib import Path
+import polars as pl
+
+DATA_DIR = Path("history_parquet_ws")
+
+
+def load_data(folder: Path) -> pl.DataFrame | None:
+    files = list(folder.glob("*.parquet"))
+    if not files:
+        return None
+    raw = pl.scan_parquet(files).collect()
+    return raw.with_columns(
+        pl.col("timestamp_utc").str.to_datetime("%Y-%m-%d %H:%M:%S%.3f").alias("dt"),
+        pl.col("profit_pct").alias("profit"),
+    )
+def run_report() -> None:
+    df = load_data(DATA_DIR)
+    if df is None or df.is_empty():
+        return
+    print(df.group_by("pair").agg(pl.len().alias("hits"), pl.col("profit").mean().round(2)))
+    print(df.sort("profit", descending=True).head(10))
+
     # 4. Analiza godzinowa (mapa cieplna 00:00 - 23:00 UTC)
     hours_grid = pl.DataFrame({"godzina_utc": list(range(24))})
 
@@ -45,3 +67,6 @@
     pl.Config.set_tbl_rows(24)
     print("\n4. Mapa aktywności według godzin (UTC):")
     print(hourly_heatmap)
+
+if __name__ == "__main__":
+    run_report()
