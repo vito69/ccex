@@ -60,6 +60,30 @@ def load_exchanges(filename: str) -> list[str]:
         content = f.read().replace("\n", ",").replace("\r", ",")
         return list(dict.fromkeys([ex.strip().lower() for ex in content.split(",") if ex.strip()]))
 
+async def load_market_fees(
+    exchanges: dict[str, ccxtpro.Exchange], pairs: list[str]
+) -> dict[tuple[str, str], float]:
+    fees: dict[tuple[str, str], float] = {}
+    failed_exchanges: list[str] = []
+
+    async def fetch_one(ex_id: str, ex: ccxtpro.Exchange):
+        try:
+            markets = await ex.load_markets()
+            for pair in pairs:
+                fee = markets.get(pair, {}).get("taker")
+                fees[(pair, ex_id)] = float(fee) if fee is not None else 0.001
+        except Exception as e:
+            print(f"[Ostrzeżenie] Pomijam {ex_id} (błąd load_markets: {e})")
+            failed_exchanges.append(ex_id)
+
+    await asyncio.gather(*(fetch_one(ex_id, ex) for ex_id, ex in exchanges.items()))
+
+    # Zamykamy i usuwamy giełdy, które nie odpowiedziały
+    for ex_id in failed_exchanges:
+        ex = exchanges.pop(ex_id)
+        await ex.close()
+
+    return fees
 
 async def init_ws_exchanges(exchange_ids: list[str]) -> dict[str, ccxtpro.Exchange]:
     """Inicjalizuje tylko te giełdy, które wspierają strumień watchOrderBook."""
@@ -214,6 +238,7 @@ def _sync_compact_parquet(part_files: list[Path], archive_path: Path) -> int:
 
 async def evaluator_and_writer_loop(
     state: dict[str, dict[str, dict]],
+    fees: dict[tuple[str, str], float],
     out_dir: Path,
     archive_path: Path,
 ) -> None:
@@ -241,13 +266,18 @@ async def evaluator_and_writer_loop(
                 best_ask_rec = min(valid_recs, key=lambda r: r["eff_ask"])
                 best_bid_rec = max(valid_recs, key=lambda r: r["eff_bid"])
 
+                ex_ask = best_ask_rec["exchange"]
+                ex_bid = best_bid_rec["exchange"]
+                if ex_ask == ex_bid:
+                    continue
+
                 vwap_ask = best_ask_rec["eff_ask"]
                 vwap_bid = best_bid_rec["eff_bid"]
-                spread_pct = round(((vwap_bid - vwap_ask) / vwap_ask) * 100, 3)
+                gross_pct = ((vwap_bid - vwap_ask) / vwap_ask) * 100
+                fee_pct = (fees.get((pair, ex_ask), 0.001) + fees.get((pair, ex_bid), 0.001)) * 100
+                net_pct = round(gross_pct - fee_pct, 3)
 
-                if MIN_PROFIT <= spread_pct <= MAX_PROFIT:
-                    ex_ask = best_ask_rec["exchange"]
-                    ex_bid = best_bid_rec["exchange"]
+                if MIN_PROFIT <= net_pct <= MAX_PROFIT:
                     key = (pair, ex_ask, ex_bid)
 
                     if now_mono - last_alert_ts.get(key, 0.0) >= ALERT_COOLDOWN_SEC:
@@ -261,14 +291,15 @@ async def evaluator_and_writer_loop(
                             "exchange_bid": ex_bid,
                             "vwap_bid": round(vwap_bid, 6),
                             "liq_bid_usdt": best_bid_rec["bid_liq_usdt"],
-                            "profit_pct": spread_pct,
+                            "gross_pct": round(gross_pct, 3),
+                            "profit_pct": net_pct,
                         }
                         buffer_rows.append(record)
                         print(
                             f"[{now_utc}] {record['pair']} | "
                             f"KUP: {record['exchange_ask']} @ {record['vwap_ask']} (płynność: {record['liq_ask_usdt']}$) -> "
                             f"SPRZEDAJ: {record['exchange_bid']} @ {record['vwap_bid']} (płynność: {record['liq_bid_usdt']}$) | "
-                            f"Zysk VWAP: +{record['profit_pct']}%"
+                            f"Zysk netto VWAP: +{record['profit_pct']}% (brutto: {record['gross_pct']}%)"
                         )
 
             # Nieblokujący zrzut bufora z RAM do Parquet
@@ -307,6 +338,8 @@ async def main():
         print("Żadna z wybranych giełd nie wspiera WebSocket watchOrderBook.")
         return
 
+    print("Pobieranie tabeli prowizji taker z giełd...")
+    fees = await load_market_fees(exchanges, PAIRS)
     print(f"Uruchamianie strumieni WebSocket dla {len(exchanges)} giełd: {', '.join(exchanges.keys())}")
     print(f"Pary: {', '.join(PAIRS)} | Wielkość symulacji VWAP: {TARGET_TRADE_USDT} USDT")
     print(f"Min. wolumen 24h: {MIN_24H_VOLUME_USDT:,} USDT | Filtr zysku: {MIN_PROFIT}% - {MAX_PROFIT}%\n")
@@ -319,7 +352,7 @@ async def main():
         for pair in PAIRS:
             tasks.append(asyncio.create_task(watch_pair_loop(ex_id, ex, pair, state, allowed_markets)))
 
-    tasks.append(asyncio.create_task(evaluator_and_writer_loop(state, OUT_DIR, ARCHIVE_FILE)))
+    tasks.append(asyncio.create_task(evaluator_and_writer_loop(state, fees, OUT_DIR, ARCHIVE_FILE)))
 
     try:
         await asyncio.gather(*tasks)
