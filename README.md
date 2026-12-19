@@ -38,3 +38,8 @@ python analyze.py
 ## Disclaimer
 
 For educational and research purposes only. While exchange taker fees are deducted from logged spreads, calculations do not factor in withdrawal fees, network transfer times, or slippage beyond the fetched order book depth. Not financial advice.
+
+## Colab
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vito69/ccex/blob/main/ccex_colab.ipynb)
+
