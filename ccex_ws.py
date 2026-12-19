@@ -27,7 +27,7 @@ OUT_DIR = Path("history_parquet_ws")
 ARCHIVE_FILE = OUT_DIR / "archive.parquet"
 
 # Filtry opłacalności i płynności
-MIN_PROFIT = 0.30              # Minimalny realny zysk brutto (%) po uwzględnieniu głębokości arkusza
+MIN_PROFIT = 0.30              # Minimalny realny zysk netto (%) po uwzględnieniu głębokości arkusza
 MAX_PROFIT = 3.50              # Maksymalny zysk (%) - wyższe to zazwyczaj zablokowane portfele
 TARGET_TRADE_USDT = 500.0      # Docelowa wielkość zlecenia w USDT do wyliczenia VWAP z order booka
 MIN_24H_VOLUME_USDT = 100_000  # Minimalny dobowy wolumen na parze (w USDT), aby giełda była brana pod uwagę

@@ -13,7 +13,7 @@ Real-time WebSocket scanner built in Python to detect cross-exchange price sprea
 ## Setup & Run
 
 ```bash
-git clone https://github.com
+git clone https://github.com/vito69/ccex.git
 cd ccex
 pip install -r requirements.txt
 python ccex_ws.py
